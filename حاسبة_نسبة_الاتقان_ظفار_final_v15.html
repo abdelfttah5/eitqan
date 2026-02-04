@@ -249,7 +249,7 @@
 
       <div class="kpi">
         <div class="k">
-          <div class="t">المتقنون (≥ 75%) — المدرسة</div>
+          <div class="t">عدد المواد المحتسبة — المدرسة</div>
           <div class="v" id="schoolMasteryCount">0</div>
         </div>
         <div class="k">
@@ -379,8 +379,29 @@
   const $ = (sel) => document.querySelector(sel);
 
   // -------------------- helpers --------------------
-  function clampInt(v){ const n = parseInt(v,10); return isFinite(n) && n>0 ? n : 0; }
-  function percent(m,t){ return (!t || t<=0) ? 0 : (m/t)*100; }
+  function normalizeDigits(v){
+    // يدعم أرقام العربية (٠١٢٣...) والفارسية (۰۱۲۳...) ويزيل الفواصل/المسافات
+    const s = (v===undefined || v===null) ? "" : String(v);
+    const ar = "٠١٢٣٤٥٦٧٨٩";
+    const fa = "۰۱۲۳۴۵۶۷۸۹";
+    return s
+      .replace(/[٠-٩]/g, d => String(ar.indexOf(d)))
+      .replace(/[۰-۹]/g, d => String(fa.indexOf(d)))
+      .replace(/[,٬\s]/g, "");
+  }
+  function clampInt(v){
+    const s = normalizeDigits(v).replace(/[^\d-]/g, "");
+    const n = parseInt(s,10);
+    return (isFinite(n) && n>=0) ? n : 0;
+  }
+  function percent(m,t){
+    m = clampInt(m);
+    t = clampInt(t);
+    if(!t || t<=0) return 0;
+    if(m < 0) m = 0;
+    if(m > t) m = t; // منع تجاوز 100%
+    return (m/t)*100;
+  }
   function fmtPct(p){ return `${Math.round(p*10)/10}%`; }
 
   // جدول الحكم (يُستخدم للتصنيف فقط)
@@ -475,6 +496,17 @@
   toast("تم إنشاء ملف PDF.");
   return true;
 }
+
+  // ===== School KPI: average of subject mastery percentages (0..100)
+  function schoolAvgKPI(){
+    // المدرسة: المؤشر العام = متوسط نسب إتقان المواد التي لها بيانات
+    let sum=0, n=0;
+    (state.subjects || []).forEach(su => {
+      const tot = subjectTotals(su);
+      if (tot.n > 0){ sum += tot.p; n++; } // مادة فيها شعب مُدخلة
+    });
+    return { p: (n ? (sum/n) : 0), n };
+  }
 
 function reportHeaderHTML(){
   const school = state.schoolName || "—";
@@ -585,31 +617,54 @@ async function shareText(title, text){
   function sectionName(grade, idx){ return `${grade}-${idx+1}`; }
 
   function sectionResult(sec){
-    const m = clampInt(sec.mastery);
-    const t = clampInt(sec.total);
+    // صف واحد: نتأكد أن المتقنين لا يتجاوزون الإجمالي
+    let m = clampInt(sec.mastery);
+    let t = clampInt(sec.total);
+    if (m < 0) m = 0;
+    if (t < 0) t = 0;
+    if (t > 0 && m > t) m = t;
+
+    // حفظ القيم المصححة داخل الحالة حتى تبقى متسقة
+    sec.mastery = m;
+    sec.total = t;
+
     const p = percent(m,t);
     return { m,t,p, r: rating(p) };
   }
 
   function gradeTotals(subject, grade){
+    // الشعبة (الصف الدراسي): النسبة = متوسط نسب الصفوف داخل الشعبة (فقط الصفوف التي فيها بيانات)
     const arr = subject.grades[String(grade)] || [];
     let m=0,t=0;
+    let sumP=0, n=0;
     arr.forEach(sec => {
       const res = sectionResult(sec);
       m += res.m;
       t += res.t;
+      if (res.t > 0){ // لا نحتسب صف فارغ
+        sumP += res.p;
+        n++;
+      }
     });
-    return { m,t,p: percent(m,t) };
+    const p = n ? (sumP / n) : 0;
+    return { m,t,p, n }; // n = عدد الصفوف المحتسبة داخل الشعبة
   }
 
   function subjectTotals(subject){
+    // المادة: النسبة = متوسط نسب الشعب (5..12) التي فيها بيانات
     let m=0,t=0;
+    let sumP=0, n=0;
     for (let g=5; g<=12; g++){
       const tot = gradeTotals(subject, g);
       m += tot.m;
       t += tot.t;
+      if (tot.n > 0){ // الشعبة فيها صفوف مُدخلة
+        sumP += tot.p;
+        n++;
+      }
     }
-    return { m,t,p: percent(m,t) };
+    const p = n ? (sumP / n) : 0;
+    return { m,t,p, n }; // n = عدد الشعب المحتسبة داخل المادة
   }
 
   function schoolMastery(){
@@ -676,56 +731,60 @@ async function shareText(title, text){
     };
 
     $("#shareSchoolBtn").onclick = async () => {
-  const mSchool = schoolMastery();
-  const tSchool = clampInt(state.schoolTotalManual);
-  const pSchool = percent(mSchool, tSchool);
-  const rSchool = rating(pSchool);
+      const kpi = schoolAvgKPI();
+      const pSchool = kpi.p;
+      const rSchool = rating(pSchool);
+      const tSchool = clampInt(state.schoolTotalManual);
 
-  const rows = state.subjects.map(su => {
-    const tot = subjectTotals(su);
-    const rr = rating(tot.p);
-    return `<tr>
-      <td>${su.name}</td>
-      <td>${su.finalScore}</td>
-      <td>${tot.m}</td>
-      <td>${tot.t}</td>
-      <td>${fmtPct(tot.p)}</td>
-      <td>${rr.label}</td>
-    </tr>`;
-  }).join("");
+      const rows = (state.subjects || []).map(su => {
+        const tot = subjectTotals(su);
+        const rr = rating(tot.p);
+        return `<tr>
+          <td>${su.name}</td>
+          <td>${su.finalScore}</td>
+          <td>${tot.m}</td>
+          <td>${tot.t}</td>
+          <td>${fmtPct(tot.p)}</td>
+          <td>${rr.label}</td>
+        </tr>`;
+      }).join("");
 
-  const htmlString = `
-    ${reportHeaderHTML()}
-    <div class="rTitle">تقرير المدرسة — الإتقان</div>
+      const htmlString = `
+        ${reportHeaderHTML()}
+        <div class="rTitle">تقرير المدرسة — مؤشر الإتقان العام</div>
 
-    <div class="rBoxRow">
-      <div class="rBox"><div class="t">المتقنون (≥75%) — المدرسة</div><div class="v">${mSchool}</div></div>
-      <div class="rBox"><div class="t">إجمالي طلبة المدرسة (يدوي)</div><div class="v">${tSchool}</div></div>
-      <div class="rBox"><div class="t">نسبة الإتقان + الحكم</div><div class="v">${fmtPct(pSchool)} — ${rSchool.label}</div></div>
-    </div>
+        <div class="rBoxRow">
+          <div class="rBox"><div class="t">مؤشر الإتقان العام للمدرسة</div><div class="v">${fmtPct(pSchool)} — ${rSchool.label}</div></div>
+          <div class="rBox"><div class="t">عدد المواد المحتسبة</div><div class="v">${kpi.n}</div></div>
+          <div class="rBox"><div class="t">إجمالي طلبة المدرسة (يدوي)</div><div class="v">${tSchool}</div></div>
+        </div>
 
-    <table class="rTable">
-      <thead>
-        <tr>
-          <th>المادة</th><th>الدرجة</th><th>المتقنون</th><th>الإجمالي</th><th>النسبة</th><th>الحكم</th>
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table>
+        <div style="font-weight:900;font-size:12px;opacity:.85;margin:6px 0 10px;text-align:center">
+          تنويه: المؤشر العام = متوسط نسب إتقان المواد
+        </div>
 
-    ${reportFooterHTML()}
-  `;
+        <table class="rTable">
+          <thead>
+            <tr>
+              <th>المادة</th><th>الدرجة</th><th>المتقنون (≥75%)</th><th>الإجمالي</th><th>نسبة المادة</th><th>الحكم</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
 
-  const safeName = (state.schoolName||"المدرسة").replace(/[\\/:*?"<>|]/g,"-");
-  const fname = `تقرير_المدرسة_${safeName}.pdf`;
-  await exportPDF("تقرير المدرسة", htmlString, fname);
-};
+        ${reportFooterHTML()}
+      `;
+
+      const safeName = (state.schoolName||"المدرسة").replace(/[\\/:*?"<>|]/g,"-");
+      const fname = `تقرير_المدرسة_${safeName}.pdf`;
+      await exportPDF("تقرير المدرسة", htmlString, fname);
+    };
 
     // KPIs
-    const mSchool = schoolMastery();
-    const tSchool = clampInt(state.schoolTotalManual);
-    const pSchool = percent(mSchool, tSchool);
-    $("#schoolMasteryCount").textContent = mSchool;
+    const kpi = schoolAvgKPI();
+    const tSchool = clampInt(state.schoolTotalManual); // للعرض فقط
+    const pSchool = kpi.p;
+    $("#schoolMasteryCount").textContent = kpi.n;      // عدد المواد المحتسبة
     $("#schoolTotalManualView").textContent = tSchool;
     $("#schoolPercent").textContent = fmtPct(pSchool);
     setBadge($("#schoolBadge"), pSchool, $("#schoolRatingText"));
@@ -1048,31 +1107,21 @@ async function shareText(title, text){
   }
 
   function refreshSchoolKpisOnly(){
-    // refresh menu kpis if menu is visible; also keep state saved
-    const mSchool = schoolMastery();
+    const kpi = schoolAvgKPI();
+    const pSchool = kpi.p;
     const tSchool = clampInt(state.schoolTotalManual);
-    const pSchool = percent(mSchool, tSchool);
 
-    const mEl = document.getElementById("schoolMasteryCount");
+    const mEl = document.getElementById("schoolMasteryCount"); // عدد المواد المحتسبة
     const tEl = document.getElementById("schoolTotalManualView");
     const pEl = document.getElementById("schoolPercent");
 
-    if (mEl) mEl.textContent = mSchool;
+    if (mEl) mEl.textContent = kpi.n;
     if (tEl) tEl.textContent = tSchool;
     if (pEl) pEl.textContent = fmtPct(pSchool);
-    setBadge(document.getElementById("schoolBadge"), pSchool, document.getElementById("schoolRatingText"));
 
-    // also subject kpis if subject view visible
-    const subj = getSubject();
-    if (subj && !document.getElementById("viewSubject").classList.contains("hidden")){
-      const tot = subjectTotals(subj);
-      $("#subMastery").textContent = tot.m;
-      $("#subTotal").textContent = tot.t;
-      $("#subPercent").textContent = fmtPct(tot.p);
-      setBadge($("#subBadge"), tot.p, $("#subRatingText"));
-    }
-    save();
+    setBadge(document.getElementById("schoolBadge"), pSchool, document.getElementById("schoolRatingText"));
   }
+
 
   // -------------------- init --------------------
   const ok = load();
